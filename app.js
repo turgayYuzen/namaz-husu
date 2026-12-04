@@ -6,9 +6,10 @@ const STORAGE_KEY = "namaz_husu_v2_prefs";
 const THOUGHT_KEY = "namaz_husu_v2_thought";
 
 const CALIB_FRAMES_NEEDED = 45;
-const GRACE_AFTER_RETURN_MS = 1500;
+const POSTURE_PAUSE_MIN_MS = 800;
+const GRACE_AFTER_RETURN_MS = 900;
 const REPEAT_ALERT_MS = 4500;
-const CLEAR_HOLD_MS = 400;
+const CLEAR_HOLD_MS = 350;
 
 const $ = (id) => document.getElementById(id);
 
@@ -166,7 +167,7 @@ let rafId = null;
 let clockInterval = null;
 let countdownInterval = null;
 let reminderTimeout = null;
-let lastVideoTs = -1;
+let lastVideoTs = 0;
 
 // Tracking & Calibration State
 let calibSamples = [];
@@ -174,12 +175,16 @@ let baseline = null;
 let ema = { headUp: 0, headSide: 0, eyeUp: 0, eyeSide: 0 };
 let faceMissingSince = 0;
 let faceReturnedAt = 0;
+let wasPosturePaused = false;
+let inGracePeriod = false;
 let distractStartTs = 0;
 let clearStartTs = 0;
 let isDistracted = false;
 let lastAlertTs = 0;
 let glowTimeout = null;
 let torchBusy = false;
+let consecutiveDetectErrors = 0;
+let recreatingModel = false;
 
 // Session Metrics
 let sessionStartMs = 0;
@@ -201,9 +206,7 @@ function ensureAudio() {
   return audioCtx;
 }
 
-function playTone(freqStart, freqEnd, durationSec, peakGain, type = "sine", delayOffset = 0) {
-  const ctx = ensureAudio();
-  if (!ctx) return;
+function scheduleTone(ctx, freqStart, freqEnd, durationSec, peakGain, type, delayOffset) {
   const t0 = ctx.currentTime + delayOffset;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
@@ -221,21 +224,36 @@ function playTone(freqStart, freqEnd, durationSec, peakGain, type = "sine", dela
   osc.stop(t0 + durationSec + 0.02);
 }
 
+function playTone(freqStart, freqEnd, durationSec, peakGain, type = "sine", delayOffset = 0) {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  if (ctx.state === "suspended") {
+    ctx
+      .resume()
+      .then(() => {
+        scheduleTone(ctx, freqStart, freqEnd, durationSec, peakGain, type, delayOffset);
+      })
+      .catch(() => {});
+  } else {
+    scheduleTone(ctx, freqStart, freqEnd, durationSec, peakGain, type, delayOffset);
+  }
+}
+
 function playGentleAlert() {
-  // Warm, non-startling wooden/chime pulse
-  playTone(240, 200, 0.22, 0.22, "sine", 0);
-  playTone(480, 400, 0.16, 0.06, "triangle", 0);
+  // Warm, non-startling wooden/chime pulse tuned for phone speakers at 1.5-2.5m
+  playTone(440, 392, 0.24, 0.42, "sine", 0);
+  playTone(660, 587, 0.18, 0.14, "triangle", 0);
 }
 
 function playCalibDone() {
   // Two soft ascending notes confirming calibration without looking at screen
-  playTone(330, 330, 0.14, 0.15, "sine", 0);
-  playTone(440, 440, 0.16, 0.16, "sine", 0.16);
+  playTone(330, 330, 0.14, 0.28, "sine", 0);
+  playTone(440, 440, 0.16, 0.28, "sine", 0.16);
 }
 
 function playTimerAnchor() {
   // Ultra-soft single low chime for camera-free autopilot breaker
-  playTone(196, 184, 0.16, 0.16, "sine", 0);
+  playTone(330, 294, 0.20, 0.30, "sine", 0);
 }
 
 function playTick() {
@@ -589,7 +607,7 @@ function getDetectionInput() {
   const swZoom = getSoftwareZoom();
   const vw = els.video.videoWidth;
   const vh = els.video.videoHeight;
-  if (swZoom <= 1.05 || !vw || !vh) {
+  if (!vw || !vh) {
     return els.video;
   }
 
@@ -597,15 +615,23 @@ function getDetectionInput() {
     procCtx = els.procCanvas.getContext("2d", { willReadFrequently: false });
   }
 
-  // Crop upper-center region where standing user's head resides
-  const cropW = vw / swZoom;
-  const cropH = vh / swZoom;
-  const sx = Math.max(0, (vw - cropW) / 2);
-  const sy = Math.max(0, (vh - cropH) * 0.25);
+  // Keep consistent aspect ratio (longest side 640px) so portrait video isn't stretched
+  const useZoomCrop = swZoom > 1.05;
+  const cropW = useZoomCrop ? vw / swZoom : vw;
+  const cropH = useZoomCrop ? vh / swZoom : vh;
+  const sx = useZoomCrop ? Math.max(0, (vw - cropW) / 2) : 0;
+  const sy = useZoomCrop ? Math.max(0, (vh - cropH) * 0.25) : 0;
 
-  els.procCanvas.width = 640;
-  els.procCanvas.height = 640;
-  procCtx.drawImage(els.video, sx, sy, cropW, cropH, 0, 0, 640, 640);
+  const scale = 640 / Math.max(cropW, cropH);
+  const targetW = Math.max(1, Math.round(cropW * scale));
+  const targetH = Math.max(1, Math.round(cropH * scale));
+
+  if (els.procCanvas.width !== targetW || els.procCanvas.height !== targetH) {
+    els.procCanvas.width = targetW;
+    els.procCanvas.height = targetH;
+  }
+
+  procCtx.drawImage(els.video, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
   return els.procCanvas;
 }
 
@@ -618,11 +644,13 @@ function startSession() {
   ema = { headUp: 0, headSide: 0, eyeUp: 0, eyeSide: 0 };
   faceMissingSince = 0;
   faceReturnedAt = 0;
+  wasPosturePaused = false;
+  inGracePeriod = false;
   distractStartTs = 0;
   clearStartTs = 0;
   isDistracted = false;
   lastAlertTs = 0;
-  lastVideoTs = -1;
+  consecutiveDetectErrors = 0;
 
   sessionStartMs = 0;
   lastTickMs = 0;
@@ -765,10 +793,16 @@ function resetCalibration() {
   calibSamples = [];
   baseline = null;
   ema = { headUp: 0, headSide: 0, eyeUp: 0, eyeSide: 0 };
+  faceMissingSince = 0;
+  faceReturnedAt = 0;
+  wasPosturePaused = false;
+  inGracePeriod = false;
   isDistracted = false;
   distractStartTs = 0;
   clearStartTs = 0;
+  consecutiveDetectErrors = 0;
   els.distractBanner.classList.add("hidden");
+  els.postureBadge.classList.add("hidden");
   els.calibCard.classList.remove("hidden");
   els.calibPct.textContent = "%0";
   els.calibBar.style.width = "0%";
@@ -787,7 +821,9 @@ function stopCameraStream() {
   }
   videoTrack = null;
   hwZoomCap = null;
+  els.video.pause();
   els.video.srcObject = null;
+  els.video.load();
 }
 
 function finishSession() {
@@ -828,14 +864,13 @@ function finishSession() {
 }
 
 // ── MEDIAPIPE FACELANDMARKER + CAMERA ───────────────────────────
-async function ensureFaceLandmarker() {
+async function ensureFaceLandmarker(forceCpu = false) {
   if (faceLandmarker) return faceLandmarker;
   setStatus("loading", "Yapay zekâ modeli yükleniyor...", "İlk açılışta birkaç saniye sürebilir");
   const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
 
-  const baseOpts = { modelAssetPath: MODEL_URL, delegate: "GPU" };
   const opts = {
-    baseOptions: baseOpts,
+    baseOptions: { modelAssetPath: MODEL_URL, delegate: forceCpu ? "CPU" : "GPU" },
     runningMode: "VIDEO",
     numFaces: 1,
     outputFaceBlendshapes: true,
@@ -884,11 +919,20 @@ async function initCameraAndModel() {
     const caps = videoTrack?.getCapabilities ? videoTrack.getCapabilities() : {};
     hwZoomCap = caps.zoom || null;
 
-    els.video.srcObject = mediaStream;
-    await new Promise((resolve) => {
-      if (els.video.readyState >= 1) resolve();
-      else els.video.onloadedmetadata = () => resolve();
+    const readyPromise = new Promise((resolve) => {
+      const checkReady = () => {
+        if (els.video.videoWidth > 0 && els.video.videoHeight > 0) {
+          els.video.removeEventListener("loadedmetadata", checkReady);
+          els.video.removeEventListener("loadeddata", checkReady);
+          resolve();
+        }
+      };
+      els.video.addEventListener("loadedmetadata", checkReady);
+      els.video.addEventListener("loadeddata", checkReady);
+      els.video.srcObject = mediaStream;
+      checkReady();
     });
+    await readyPromise;
     await els.video.play();
     await applyZoomSettings();
 
@@ -975,7 +1019,8 @@ function handleDetectionResult(result, nowMs) {
 
   if (!feat) {
     if (!faceMissingSince) faceMissingSince = nowMs;
-    if (baseline && nowMs - faceMissingSince > 350) {
+    if (baseline && nowMs - faceMissingSince >= POSTURE_PAUSE_MIN_MS) {
+      wasPosturePaused = true;
       els.postureBadge.classList.remove("hidden");
       els.distractBanner.classList.add("hidden");
       els.delayFill.style.width = "0%";
@@ -989,10 +1034,13 @@ function handleDetectionResult(result, nowMs) {
     return;
   }
 
-  // Face returned after rükû/secde
-  if (faceMissingSince) {
-    faceMissingSince = 0;
+  // Face returned: only enter grace period if it had genuinely paused for ruku/secde
+  faceMissingSince = 0;
+  if (wasPosturePaused) {
+    wasPosturePaused = false;
     faceReturnedAt = nowMs;
+    inGracePeriod = true;
+    ema = { headUp: 0, headSide: 0, eyeUp: 0, eyeSide: 0 };
     els.postureBadge.classList.add("hidden");
   }
 
@@ -1022,10 +1070,14 @@ function handleDetectionResult(result, nowMs) {
     return;
   }
 
-  // Grace period right after rising from rükû/secde
-  if (faceReturnedAt && nowMs - faceReturnedAt < GRACE_AFTER_RETURN_MS) {
-    setStatus("focused", "Kıyama Dönüş", "Odak sabitleniyor...");
-    return;
+  // Grace period right after rising from genuine rükû/secde
+  if (inGracePeriod) {
+    if (nowMs - faceReturnedAt < GRACE_AFTER_RETURN_MS) {
+      setStatus("focused", "Kıyama Dönüş", "Odak sabitleniyor...");
+      return;
+    }
+    inGracePeriod = false;
+    setStatus("focused", "Huşu Takibi Aktif ✓", "Gözleriniz secde noktasında");
   }
 
   // Upward head tilt ONLY (tilting down toward secde yields 0)
@@ -1059,12 +1111,6 @@ function handleDetectionResult(result, nowMs) {
     ema.eyeUp > eyeThr ||
     ema.eyeSide > eyeThr * 1.35;
 
-  const frameClear =
-    ema.headUp < headThr * 0.8 &&
-    ema.headSide < yawThr * 0.8 &&
-    ema.eyeUp < eyeThr * 0.8 &&
-    ema.eyeSide < eyeThr * 1.05;
-
   const delayMs = prefs.delaySec * 1000;
 
   if (frameDistracted) {
@@ -1091,7 +1137,7 @@ function handleDetectionResult(result, nowMs) {
     if (!isDistracted) {
       distractStartTs = 0;
       els.delayFill.style.width = "0%";
-    } else if (frameClear) {
+    } else {
       if (!clearStartTs) clearStartTs = nowMs;
       if (nowMs - clearStartTs >= CLEAR_HOLD_MS) {
         isDistracted = false;
@@ -1105,19 +1151,41 @@ function handleDetectionResult(result, nowMs) {
   }
 }
 
+async function recoverModelWithCpu() {
+  if (recreatingModel) return;
+  recreatingModel = true;
+  try {
+    faceLandmarker?.close?.();
+  } catch {}
+  faceLandmarker = null;
+  try {
+    await ensureFaceLandmarker(true);
+    consecutiveDetectErrors = 0;
+  } catch (err) {
+    console.warn("CPU fallback model init failed:", err);
+  } finally {
+    recreatingModel = false;
+  }
+}
+
 function detectionLoop() {
   if (!sessionActive) return;
   if (effectiveMode !== "camera" && effectiveMode !== "both") return;
 
-  if (faceLandmarker && els.video.readyState >= 2 && els.video.videoWidth > 0) {
+  if (faceLandmarker && !recreatingModel && els.video.readyState >= 2 && els.video.videoWidth > 0) {
     const input = getDetectionInput();
     const ts = Math.max(Math.floor(performance.now()), lastVideoTs + 1);
     lastVideoTs = ts;
     try {
       const result = faceLandmarker.detectForVideo(input, ts);
+      consecutiveDetectErrors = 0;
       handleDetectionResult(result, Date.now());
     } catch (err) {
+      consecutiveDetectErrors += 1;
       console.warn("detectForVideo error:", err);
+      if (consecutiveDetectErrors >= 3 && !recreatingModel) {
+        recoverModelWithCpu();
+      }
     }
   }
 
